@@ -712,23 +712,40 @@ if __name__ == "__main__":
     # uncomment and edit to pin specific models.
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=5,
+        predictions_per_research_report=3,  # cost control
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        llms={
+            # Cost-conscious OpenRouter setup (USD per 1M tokens in/out, Dec 2026)
+            "default": GeneralLlm(
+                model="openrouter/anthropic/claude-sonnet-5.5",  # $2 / $10
+                temperature=0.3,
+                timeout=120,
+                allowed_tries=2,
+            ),
+            # Research: cheap model + OpenRouter's built-in web search (:online)
+            "researcher": GeneralLlm(
+                model="openrouter/anthropic/claude-haiku-5.5:online",  # $0.10 / $0.50 + search fee
+                temperature=0.1,
+                timeout=120,
+                allowed_tries=2,
+            ),
+            "summarizer": GeneralLlm(
+                model="openrouter/anthropic/claude-haiku-5.5",
+                temperature=0.3,
+                timeout=60,
+                allowed_tries=2,
+            ),
+            "parser": GeneralLlm(
+                model="openrouter/anthropic/claude-haiku-5.5",
+                temperature=0.0,
+                timeout=60,
+                allowed_tries=2,
+            ),
+        },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
