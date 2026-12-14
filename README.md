@@ -1,3 +1,5 @@
+This is WillDaDev-Bot's code for the Metaculus FutureEval/MiniBench bot tournaments, based on the official template, run on a schedule with `start_bot.sh` (every 20 min).
+
 # Simple Metaculus forecasting bot
 This repository contains a simple bot meant to get you started with creating your own bot for the AI Forecasting Tournament. Go to https://www.metaculus.com/futureeval/participate/ for more info and tournament rules (and then go to the  "Getting Started" section of our [resources](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#want-to-join-the-ai-forecasting-benchmark) page).
 
