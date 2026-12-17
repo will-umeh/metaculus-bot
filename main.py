@@ -772,7 +772,20 @@ if __name__ == "__main__":
                 client.CURRENT_MINIBENCH_ID, return_exceptions=True
             )
         )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
+        # Market Pulse Challenge 26Q4 (id 33131 / "market-pulse-26q4"): bots are prize-eligible.
+        # Already-forecast questions are skipped, so each open subquestion gets one forecast.
+        try:
+            market_pulse_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_MARKET_PULSE_ID, return_exceptions=True
+                )
+            )
+        except Exception as e:  # never let Market Pulse break MiniBench/FutureEval
+            logger.error(f"Market Pulse run failed: {e}")
+            market_pulse_reports = [e]
+        forecast_reports = (
+            seasonal_tournament_reports + minibench_reports + market_pulse_reports
+        )
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
