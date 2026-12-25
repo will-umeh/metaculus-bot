@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import contextvars
 import logging
 from datetime import datetime, timezone
 from typing import Literal
@@ -40,7 +41,12 @@ from forecasting_tools import (
     clean_indents,
     structure_output,
 )
+from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
 from integrations.keenable_searcher import KeenableSearcher
+from calibration_postprocess import aggregate_any_prediction, clamp_binary_probability
+from live_data_feeds import fetch_live_domain_data
+from prediction_markets import fetch_prediction_market_odds
+from resolution_fetcher import fetch_resolution_sources
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
@@ -127,6 +133,127 @@ class FallTemplateBot2026(ForecastBot):
     _concurrency_limiter = asyncio.Semaphore(_max_concurrent_questions)
     _structure_output_validation_samples = 2
 
+    # Cross-family ensemble slots (1x Claude, 1x GPT, 1x Gemini) combined by mean.
+    FORECASTER_SLOTS: tuple[str, ...] = (
+        "forecaster_claude",
+        "forecaster_gpt",
+        "forecaster_gemini",
+    )
+    _active_forecaster_slot: contextvars.ContextVar[str] = contextvars.ContextVar(
+        "active_forecaster_slot", default="default"
+    )
+
+    @classmethod
+    def _llm_config_defaults(cls) -> dict[str, str | GeneralLlm | None]:
+        defaults = super()._llm_config_defaults()
+        defaults["forecaster_claude"] = defaults.get("default")
+        defaults["forecaster_gpt"] = defaults.get("default")
+        defaults["forecaster_gemini"] = defaults.get("default")
+        return defaults
+
+    def _get_configured_forecaster_slots(self) -> list[str]:
+        configured: list[str] = []
+        for slot in self.FORECASTER_SLOTS:
+            try:
+                self.get_llm(slot, "llm")
+                configured.append(slot)
+            except Exception:
+                continue
+        return configured or ["default"]
+
+    def _get_active_forecaster_llm(self) -> GeneralLlm:
+        slot = self._active_forecaster_slot.get()
+        try:
+            return self.get_llm(slot, "llm")
+        except Exception:
+            return self.get_llm("default", "llm")
+
+    async def _make_prediction_with_slot(
+        self,
+        question: MetaculusQuestion,
+        research: str,
+        slot: str,
+    ) -> ReasonedPrediction[PredictionTypes]:
+        token = self._active_forecaster_slot.set(slot)
+        try:
+            model_name = GeneralLlm.to_model_name(self._get_active_forecaster_llm())
+            logger.info(
+                "Forecasting %s with slot=%s model=%s",
+                question.page_url,
+                slot,
+                model_name,
+            )
+            return await self._make_prediction(question, research)
+        finally:
+            self._active_forecaster_slot.reset(token)
+
+    async def _research_and_make_predictions(
+        self, question: MetaculusQuestion
+    ) -> ResearchWithPredictions[PredictionTypes]:
+        notepad = await self._get_notepad(question)
+        notepad.total_research_reports_attempted += 1
+        research = await self.run_research(question)
+        summary_report = await self.summarize_research(question, research)
+        research_to_use = (
+            summary_report if self.use_research_summary_to_forecast else research
+        )
+
+        slots = self._get_configured_forecaster_slots()
+        assigned_slots = [
+            slots[i % len(slots)]
+            for i in range(self.predictions_per_research_report)
+        ]
+        tasks = [
+            self._make_prediction_with_slot(question, research_to_use, slot)
+            for slot in assigned_slots
+        ]
+        valid_predictions, errors, exception_group = (
+            await self._gather_results_and_exceptions(tasks)
+        )
+        if errors:
+            logger.warning(
+                "Ensemble partial failure on %s (%d/%d succeeded): %s",
+                question.page_url,
+                len(valid_predictions),
+                len(tasks),
+                errors,
+            )
+        if len(valid_predictions) == 0:
+            assert exception_group, "Exception group should not be None"
+            self._reraise_exception_with_prepended_message(
+                exception_group,
+                "Error while running research and predictions",
+            )
+        return ResearchWithPredictions(
+            research_report=research,
+            summary_report=summary_report,
+            errors=errors,
+            predictions=valid_predictions,
+        )
+
+    async def _aggregate_predictions(
+        self,
+        predictions: list[PredictionTypes],
+        question: MetaculusQuestion,
+    ) -> PredictionTypes:
+        if not predictions:
+            raise ValueError("Cannot aggregate empty list of predictions")
+        try:
+            agg = aggregate_any_prediction(predictions, question)
+            logger.info(
+                "Mean-aggregated %d predictions for %s",
+                len(predictions),
+                question.page_url,
+            )
+            return agg
+        except Exception as e:
+            logger.warning(
+                "Custom mean aggregation failed for %s (%s); falling back to parent aggregator",
+                question.page_url,
+                e,
+            )
+            return await super()._aggregate_predictions(predictions, question)
+
     ##################################### RESEARCH #####################################
 
     async def run_research(self, question: MetaculusQuestion) -> str:
@@ -163,7 +290,32 @@ class FallTemplateBot2026(ForecastBot):
                 research = ""
             else:
                 research = await self.get_llm("researcher", "llm").invoke(prompt)
-            logger.info(f"Found Research for URL {question.page_url}:\n{research}")
+            # Concurrently fetch live resolution sources, domain data feeds, and public prediction-market odds.
+            res_sources, domain_data, market_odds = await asyncio.gather(
+                asyncio.to_thread(fetch_resolution_sources, question),
+                asyncio.to_thread(fetch_live_domain_data, question),
+                asyncio.to_thread(fetch_prediction_market_odds, question),
+                return_exceptions=True,
+            )
+            extra_sections: list[str] = []
+            for label, section in (
+                ("resolution_sources", res_sources),
+                ("live_domain_data", domain_data),
+                ("prediction_markets", market_odds),
+            ):
+                if isinstance(section, Exception):
+                    logger.warning("Enrichment %s failed: %s", label, section)
+                elif isinstance(section, str) and section.strip():
+                    extra_sections.append(section.strip())
+
+            if extra_sections:
+                research = (research.rstrip() + "\n\n" + "\n\n".join(extra_sections)).strip()
+            logger.info(
+                "Found Research for URL %s (total %d chars, %d live enrichment sections)",
+                question.page_url,
+                len(research),
+                len(extra_sections),
+            )
             return research
 
     @staticmethod
@@ -238,7 +390,7 @@ class FallTemplateBot2026(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._get_active_forecaster_llm().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -253,7 +405,7 @@ class FallTemplateBot2026(ForecastBot):
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
-        decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
+        decimal_pred = clamp_binary_probability(binary_prediction.prediction_in_decimal)
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
@@ -320,7 +472,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._get_active_forecaster_llm().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -403,7 +555,7 @@ class FallTemplateBot2026(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._get_active_forecaster_llm().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -499,7 +651,7 @@ class FallTemplateBot2026(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._get_active_forecaster_llm().invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -719,9 +871,31 @@ if __name__ == "__main__":
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
         llms={
-            # Cost-conscious OpenRouter setup (USD per 1M tokens in/out, Dec 2026)
+            # Cross-family 3-model ensemble (1x Claude, 1x GPT, 1x Gemini) combined by mean.
+            # Pricing verified via OpenRouter /api/v1/models (USD per 1M tokens in/out, Dec 2026):
+            #   anthropic/claude-sonnet-5.5      : $2.00 / $10.00
+            #   openai/gpt-5.4                   : $2.50 / $15.00
+            #   google/gemini-3.1-pro-preview    : $2.00 / $12.00
             "default": GeneralLlm(
-                model="openrouter/anthropic/claude-sonnet-5.5",  # $2 / $10
+                model="openrouter/anthropic/claude-sonnet-5.5",
+                temperature=0.3,
+                timeout=120,
+                allowed_tries=2,
+            ),
+            "forecaster_claude": GeneralLlm(
+                model="openrouter/anthropic/claude-sonnet-5.5",
+                temperature=0.3,
+                timeout=120,
+                allowed_tries=2,
+            ),
+            "forecaster_gpt": GeneralLlm(
+                model="openrouter/openai/gpt-5.4",
+                temperature=0.3,
+                timeout=120,
+                allowed_tries=2,
+            ),
+            "forecaster_gemini": GeneralLlm(
+                model="openrouter/google/gemini-3.1-pro-preview",
                 temperature=0.3,
                 timeout=120,
                 allowed_tries=2,
